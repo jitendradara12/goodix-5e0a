@@ -59,11 +59,12 @@ class TestF90SuspendRecovery(unittest.TestCase):
 
     def test_suspend_recovery_lifecycle(self):
         """Parked TLS dies on suspend; stale callbacks drop; fresh activation after resume."""
-        out = self.run_harness(self.suspend, "1..15")
+        out = self.run_harness(self.suspend, "1..17")
         self.assertIn("ok 10 /goodix/frame/normalization", out)
         self.assertIn("ok 11 /goodix/prints/processing-format", out)
         self.assertNotIn("not ok", out)
-        for case in ("cold-reads-otp", "warm-reuse-and-cold-fallback", "invalid-otp-defaults", "otp-error-stops-before-tls"):
+        for case in ("cold-reads-otp", "warm-reuse-and-cold-fallback", "invalid-otp-defaults",
+                     "otp-error-stops-before-tls", "cancel-during-park-probe", "park-probe-error-retries-warm"):
             self.assertIn("/goodix/activation/" + case, out)
         for i, case in enumerate(("park-suspend-resume", "late-tls-after-cancel",
                                   "late-probe-after-suspend", "late-park-enable-after-cancel",
