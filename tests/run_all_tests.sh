@@ -10,6 +10,10 @@ export GOODIX_NATIVE_TESTS="${GOODIX_NATIVE_TESTS:-required}"
 export GOODIX_SUSPEND_TESTS="${GOODIX_SUSPEND_TESTS:-$GOODIX_NATIVE_TESTS}"
 # Integrated runs must build from this checkout, never reuse inherited binaries.
 unset GOODIX_NATIVE_HARNESS GOODIX_SUSPEND_HARNESS GOODIX_SUSPEND_DISPATCH_HARNESS
+case "$GOODIX_SUSPEND_TESTS" in
+    required|skip) ;;
+    *) echo 'GOODIX_SUSPEND_TESTS must be required or skip' >&2; exit 1 ;;
+esac
 case "$GOODIX_NATIVE_TESTS" in
     required)
         echo 'Building required native harness...'
@@ -21,8 +25,18 @@ case "$GOODIX_NATIVE_TESTS" in
     *) echo 'GOODIX_NATIVE_TESTS must be required or skip' >&2; exit 1 ;;
 esac
 case "$GOODIX_SUSPEND_TESTS" in
-    required|skip) ;;
-    *) echo 'GOODIX_SUSPEND_TESTS must be required or skip' >&2; exit 1 ;;
+    required)
+        echo 'Building required suspend harnesses...'
+        suspend_output=$(timeout 1200 bash scripts/build_suspend_harness.sh)
+        mapfile -t suspend_paths <<< "$suspend_output"
+        if [[ ${#suspend_paths[@]} -ne 2 || ! -x ${suspend_paths[0]} || ! -x ${suspend_paths[1]} ]]; then
+            echo 'Required suspend harnesses unavailable' >&2
+            exit 1
+        fi
+        export GOODIX_SUSPEND_HARNESS="${suspend_paths[0]}"
+        export GOODIX_SUSPEND_DISPATCH_HARNESS="${suspend_paths[1]}"
+        ;;
+    skip) echo 'SKIP suspend harnesses (explicit GOODIX_SUSPEND_TESTS=skip; not a required-lane pass)' ;;
 esac
 
 if command -v nix-instantiate >/dev/null 2>&1; then
@@ -33,33 +47,4 @@ else
     echo 'SKIP Nix evaluation (nix-instantiate not installed)'
 fi
 
-TOTAL_PASSED=0
-TOTAL_SKIPPED=0
-run_tier() {
-    local name=$1 directory=$2 output count skipped passed
-    echo "Running $name"
-    if ! output=$(python3 -m unittest discover -s "$directory" -v 2>&1); then
-        printf '%s\n' "$output"
-        return 1
-    fi
-    printf '%s\n' "$output"
-    count=$(printf '%s\n' "$output" | sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p')
-    [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] || { echo "Missing or empty unittest test count for $name" >&2; return 1; }
-    skipped=$(printf '%s\n' "$output" | sed -nE 's/^OK \(.*skipped=([0-9]+).*\)$/\1/p')
-    skipped=${skipped:-0}
-    passed=$(printf '%s\n' "$output" | grep -c '\.\.\. ok$' || true)
-    echo "$name: $passed passed, $skipped skipped"
-    TOTAL_PASSED=$((TOTAL_PASSED + passed))
-    TOTAL_SKIPPED=$((TOTAL_SKIPPED + skipped))
-    TOTAL_EXECUTED=$((TOTAL_EXECUTED + count - skipped))
-}
-
-TOTAL_EXECUTED=0
-run_tier 'Tier 1 (Feature Coverage)' tests/tier1_feature
-run_tier 'Tier 4 (Application Scenarios)' tests/tier4_realworld
-run_tier 'Tier 5 (Adversarial Tests)' tests/tier5_adversarial
-
-printf '\nTotal Tests Executed: %d\nTotal Tests Passed: %d\nTotal Tests Skipped: %d\n' \
-    "$TOTAL_EXECUTED" "$TOTAL_PASSED" "$TOTAL_SKIPPED"
-echo 'Software test suite completed without failures. See skipped count above.'
-echo 'Hardware verification and release readiness are not established by this suite.'
+python3 tests/run_software_tiers.py
