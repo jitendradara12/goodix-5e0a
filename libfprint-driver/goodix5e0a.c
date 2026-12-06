@@ -273,10 +273,22 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
 
+  guint generation = goodix_activation_gen_get (dev);
+  if (fpi_ssm_get_cur_state (ssm) == ACTIVATE_READ_AND_NOP)
+    fpi_ssm_set_data (ssm, GUINT_TO_POINTER (generation), NULL);
+  else if (GPOINTER_TO_UINT (fpi_ssm_get_data (ssm)) != generation)
+    {
+      fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                     "Activation claim ended"));
+      return;
+    }
+
   /* Ticket 40: READ_AND_NOP starts read loop; skips middle states on warm path. */
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case ACTIVATE_READ_AND_NOP:
+      /* Re-arm park eligibility only after this handshake and chip enable. */
+      self->warm_ok = FALSE;
       goodix_start_read_loop (dev);
       goodix_send_nop (dev, goodixtls5xx_check_none, ssm);
       break;
@@ -337,7 +349,7 @@ on_chip_enabled (FpDevice *dev, gpointer user_data, GError *error)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
 
-  if (user_data && GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
+  if (GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
     {
       fp_dbg ("dropping stale on_chip_enabled completion");
       if (error)
@@ -484,7 +496,8 @@ on_parked_health_reply (FpDevice *dev, gpointer user_data, GError *error)
              (g_get_monotonic_time () - self->tls_parked_at) / (gdouble) G_USEC_PER_SEC,
              gen);
   fp_dbg ("parked TLS session healthy, confirming chip enable");
-  goodix_send_enable_chip (dev, TRUE, on_chip_enabled, NULL);
+  self->warm_ok = FALSE;
+  goodix_send_enable_chip (dev, TRUE, on_chip_enabled, user_data);
 }
 
 /* Ticket 48: config upload callback used after TLS succeeds (cold path).
@@ -493,7 +506,7 @@ static void
 on_post_tls_config_uploaded (FpDevice *dev, gboolean success,
                              gpointer user_data, GError *error)
 {
-  if (user_data && GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
+  if (GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
     {
       fp_dbg ("dropping stale on_post_tls_config_uploaded completion");
       if (error)
@@ -584,6 +597,12 @@ static void
 activate_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
+
+  if (GPOINTER_TO_UINT (fpi_ssm_get_data (ssm)) != goodix_activation_gen_get (dev))
+    {
+      g_clear_error (&error);
+      return;
+    }
 
   G_DEBUG_HERE ();
   if (!error)

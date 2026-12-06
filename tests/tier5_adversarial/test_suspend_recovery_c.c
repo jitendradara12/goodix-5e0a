@@ -229,6 +229,29 @@ static void test_late_probe_after_suspend (void)
   g_clear_pointer (&probe, g_free);
 }
 
+static void test_late_park_enable_after_cancel (void)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
+  tls_alive = self->warm_ok = TRUE;
+  goodix5e0a_deactivate ((FpImageDevice *) dev);
+  dev_activate ((FpImageDevice *) dev);
+  g_assert_nonnull (probe);
+  ((GoodixNoneCallback) probe->callback) (dev, probe->user_data, NULL);
+  g_clear_pointer (&probe, g_free);
+  g_assert_cmpuint (enables, ==, 1);
+  dev_cancel (dev);
+  g_assert_false (tls_alive);
+  dev_activate ((FpImageDevice *) dev);
+  enable_cb (dev, enable_data, NULL);
+  g_assert_null (self->scan_ssm);
+  g_assert_false (self->warm_ok);
+  tls_cb (dev, tls_data, NULL);
+  enable_cb (dev, enable_data, NULL);
+  g_assert_nonnull (self->scan_ssm);
+  goodix5e0a_suspend (dev);
+}
+
 static void test_active_scan_cancel (void)
 {
   g_autoptr(FpDevice) dev = new_device ();
@@ -623,6 +646,7 @@ int main (int argc, char **argv)
   g_test_add_func ("/goodix/lifecycle/park-suspend-resume", test_park_suspend_resume);
   g_test_add_func ("/goodix/lifecycle/late-tls-after-cancel", test_late_tls_after_cancel);
   g_test_add_func ("/goodix/lifecycle/late-probe-after-suspend", test_late_probe_after_suspend);
+  g_test_add_func ("/goodix/lifecycle/late-park-enable-after-cancel", test_late_park_enable_after_cancel);
   g_test_add_func ("/goodix/lifecycle/active-scan-cancel", test_active_scan_cancel);
   g_test_add_func ("/goodix/lifecycle/public-idle-suspend", test_public_idle_suspend);
   g_test_add_func ("/goodix/frame/normalization", test_frame_normalization);
