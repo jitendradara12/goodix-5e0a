@@ -25,6 +25,9 @@ in driver.overrideAttrs (old: {
     $CC -o test_milan_raster ${../tests/tier5_adversarial/test_milan_raster_c.c} \
       -I.. -DGOODIX_MILAN_C_INCLUDE='"libfprint/drivers/goodixtls/goodix_milan.c"' \
       $(pkg-config --cflags --libs glib-2.0) -lm
+    $CC -O2 -Wall -Wextra -Werror -o test_bandpass ${../tests/tier5_adversarial/test_bandpass_c.c} \
+      -I.. -DGOODIX_IMAGE_HEADER='"libfprint/drivers/goodixtls/goodix5e0a-image.h"' \
+      $(pkg-config --cflags --libs glib-2.0) -lm
   '';
   doCheck = true;
   checkPhase = ''
@@ -33,11 +36,13 @@ in driver.overrideAttrs (old: {
     LD_LIBRARY_PATH="$PWD/libfprint" ./test_tls_rejection
     ./test_protocol
     ./test_milan_raster
+    ./test_bandpass
     runHook postCheck
   '';
   postInstall = (old.postInstall or "") + ''
     install -Dm755 test_ssm_teardown "$out/bin/test_ssm_teardown"
     install -Dm755 test_protocol "$out/bin/test_protocol"
     install -Dm755 test_milan_raster "$out/bin/test_milan_raster"
+    install -Dm755 test_bandpass "$out/bin/test_bandpass"
   '';
 })
