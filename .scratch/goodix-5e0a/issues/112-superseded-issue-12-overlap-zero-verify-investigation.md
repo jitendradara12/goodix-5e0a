@@ -1,5 +1,7 @@
 # 112: Investigate Issue #12 Headline Symptom: Overlap=0 Leading to Verify No-Match
 
+**Status:** superseded by ticket 124. The approach below predates the current band-pass raster and the corrected OTP activation path.
+
 **What to build/investigate:**
 Investigate why Issue #12 reporter experiences consistent `verify-no-match` despite successful enrollment (`overlap=0`, `quality=0` during verification candidate ranking):
 1. In Ticket 111, `legacy-experiments/capture_live_burst.py` was hardened with `--psk` and `/etc/libfprint/goodix-5e0a.psk` support, giving users a working, reproducible frame capture tool using their machine's decrypted key.
@@ -8,8 +10,6 @@ Investigate why Issue #12 reporter experiences consistent `verify-no-match` desp
 4. Validate whether the standard 3x3 local-mean residual normalization (midpoint 128, gain 1.5 calibrated in Ticket 104) suppresses minutiae on their specific glass/sensor revision, or whether candidate ranking score thresholds / Milan `identifyImage` reject the candidate due to spatial displacement or lack of template auto-learning (Tickets 105–108).
 
 **Blocked by:** User hardware burst capture using hardened `capture_live_burst.py`.
-
-**Status:** ready-for-agent
 
 ## Context & Rationale
 

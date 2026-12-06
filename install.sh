@@ -4,23 +4,38 @@ set -euo pipefail
 
 fail() { echo "ERROR: $*" >&2; return 1; }
 
+check_install_destinations() {
+    local prefix=$1 dropdir=$2 dropin=$2/90-goodix.conf
+    [[ ! -e "$prefix" && ! -L "$prefix" ]] || { fail "Destination exists: $prefix. Uninstall an owned installation first."; return 1; }
+    if [[ -L "$dropdir" || ( -e "$dropdir" && ! -d "$dropdir" ) ]]; then
+        fail "Drop-in location is not a real directory: $dropdir"
+        return 1
+    fi
+    [[ ! -e "$dropin" && ! -L "$dropin" ]] || { fail "Drop-in already exists: $dropin (preserving it)"; return 1; }
+}
+
 # These transactions also run unprivileged against temporary paths in the tests.
 # Production calls below use fixed paths, never a caller-supplied install root.
 install_files() (
     set -euo pipefail
-    local stage=$1 prefix=$2 dropdir=$3 made_prefix=false made_dropdir=false committed=false
+    local stage=$1 prefix=$2 dropdir=$3 dropin=$3/90-goodix.conf
+    local made_prefix=false made_dropdir=false committed=false dropin_tmp=''
     local marker='goodix-5e0a private install v1'
-    [[ ! -e "$prefix" && ! -L "$prefix" ]] || { fail "Destination exists: $prefix"; exit 1; }
-    [[ ! -e "$dropdir" && ! -L "$dropdir" ]] || { fail "Drop-in directory exists: $dropdir (preserving it)"; exit 1; }
+    check_install_destinations "$prefix" "$dropdir"
     # shellcheck disable=SC2329 # Invoked by the EXIT trap.
     cleanup_install() {
+        local rolled_back_dropin=false
+        # The source inode also identifies a publication interrupted immediately
+        # after ln, before control returned to the shell.
+        if [[ $committed == false && -n "$dropin_tmp" && ! -L "$dropin" && "$dropin_tmp" -ef "$dropin" ]]; then
+            rm -f -- "$dropin"
+            rolled_back_dropin=true
+        fi
+        if [[ -n "$dropin_tmp" ]]; then rm -f -- "$dropin_tmp"; fi
         if [[ $committed == false ]]; then
-            if [[ $made_dropdir == true ]]; then
-                rm -f -- "$dropdir/90-goodix.conf"
-                rmdir -- "$dropdir" || true
-            fi
+            if [[ $made_dropdir == true ]]; then rmdir -- "$dropdir" || true; fi
             if [[ $made_prefix == true ]]; then rm -rf -- "$prefix"; fi
-            systemctl daemon-reload || true
+            if [[ $rolled_back_dropin == true ]]; then systemctl daemon-reload || true; fi
         fi
     }
     trap cleanup_install EXIT
@@ -28,13 +43,23 @@ install_files() (
     trap 'exit 143' TERM
     mkdir -m 0755 -- "$prefix"
     made_prefix=true
-    mkdir -m 0755 -- "$dropdir"
-    made_dropdir=true
+    if [[ ! -d "$dropdir" ]]; then
+        mkdir -m 0755 -- "$dropdir"
+        made_dropdir=true
+    fi
     cp -R --no-preserve=ownership -- "$stage/." "$prefix/"
     chmod -R go-w -- "$prefix"
-    printf '%s\n' "$marker" > "$prefix/.goodix-install"
+    if [[ $made_dropdir == true ]]; then
+        printf '%s\n' "$marker" > "$prefix/.goodix-install"
+    else
+        printf '%s\n%s\n' "$marker" 'keep existing drop-in directory' > "$prefix/.goodix-install"
+    fi
+    dropin_tmp="$(mktemp -- "$dropdir/.goodix.XXXXXXXXXX")"
     printf '# %s\n[Service]\nEnvironment=LD_LIBRARY_PATH=%s/lib\nEnvironment=GOODIX_ENGINE_DLL_PATH=%s/GoodixEngineAdapter.dll\n' \
-        "$marker" "$prefix" "$prefix" > "$dropdir/90-goodix.conf"
+        "$marker" "$prefix" "$prefix" > "$dropin_tmp"
+    chmod 0644 -- "$dropin_tmp"
+    # Publish the complete file without replacing a drop-in created after preflight.
+    ln --no-target-directory -- "$dropin_tmp" "$dropin"
     systemctl daemon-reload
     committed=true
 )
@@ -42,14 +67,22 @@ install_files() (
 uninstall_files() (
     set -euo pipefail
     local prefix=$1 dropdir=$2 marker='goodix-5e0a private install v1'
+    local owns_dropdir=false
     # Validate both ownership records before removing anything. Never remove prints.
     [[ -d "$prefix" && ! -L "$prefix" && ! -L "$prefix/.goodix-install" ]] || { fail "Not an owned installation: $prefix"; exit 1; }
     [[ -d "$dropdir" && ! -L "$dropdir" && ! -L "$dropdir/90-goodix.conf" ]] || { fail "Not an owned drop-in: $dropdir"; exit 1; }
-    printf '%s\n' "$marker" | cmp -s - "$prefix/.goodix-install" || { fail 'Installation marker differs; leaving files alone'; exit 1; }
+    if printf '%s\n' "$marker" | cmp -s - "$prefix/.goodix-install"; then
+        owns_dropdir=true
+    elif ! printf '%s\n%s\n' "$marker" 'keep existing drop-in directory' | cmp -s - "$prefix/.goodix-install"; then
+        fail 'Installation marker differs; leaving files alone'
+        exit 1
+    fi
     printf '# %s\n[Service]\nEnvironment=LD_LIBRARY_PATH=%s/lib\nEnvironment=GOODIX_ENGINE_DLL_PATH=%s/GoodixEngineAdapter.dll\n' \
         "$marker" "$prefix" "$prefix" | cmp -s - "$dropdir/90-goodix.conf" || { fail 'Drop-in differs; leaving files alone'; exit 1; }
     rm -- "$dropdir/90-goodix.conf"
-    rmdir -- "$dropdir" 2>/dev/null || true # Preserve any drop-ins added afterwards.
+    if [[ $owns_dropdir == true ]]; then
+        rmdir -- "$dropdir" 2>/dev/null || true # Preserve any drop-ins added afterwards.
+    fi
     rm -rf -- "$prefix"
     systemctl daemon-reload
 )
@@ -80,6 +113,28 @@ build_stage() (
     DESTDIR="$tmp/stage" ninja -C build install
     install -m 0644 -- "$dll" "$tmp/stage/opt/goodix-libfprint/GoodixEngineAdapter.dll"
     test -f "$tmp/stage/opt/goodix-libfprint/lib/libfprint-2.so.2"
+)
+
+publish_build_output() (
+    set -euo pipefail
+    local stage=$1 output=$2 staging
+    local parent
+    # Trim trailing slashes without losing newlines in path components.
+    while [[ $output != / && $output == */ ]]; do
+        output=${output%/}
+    done
+    [[ $output == */* ]] || output=./$output
+    parent=${output%/*}
+    staging="$(mktemp -d -- "$parent/.goodix-build.XXXXXXXXXX")"
+    trap 'rm -rf -- "$staging"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -R -- "$stage/." "$staging/"
+    chmod 0755 -- "$staging"
+    # A sibling rename publishes a complete tree. mv -n can skip a collision
+    # with status 0, so also check whether the staging directory was moved.
+    mv --no-clobber --no-target-directory -- "$staging" "$output"
+    [[ ! -e "$staging" ]] || { fail "Output already exists: $output"; exit 1; }
 )
 
 usage() {
@@ -231,9 +286,7 @@ main() (
     if [[ $mode == build ]]; then
         [[ ! -e $output && ! -L $output ]] || { fail "Output already exists: $output"; exit 1; }
     else
-        [[ ! -e $prefix && ! -L $prefix && ! -e $dropdir && ! -L $dropdir ]] || {
-            fail "Refusing existing $prefix or $dropdir. No files overwritten; uninstall an owned installation first."; exit 1;
-        }
+        check_install_destinations "$prefix" "$dropdir"
     fi
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     [[ -n $DLL || ! -f $script_dir/windows_driver/GoodixEngineAdapter.dll ]] || DLL="$script_dir/windows_driver/GoodixEngineAdapter.dll"
@@ -274,8 +327,7 @@ main() (
     [[ ${#missing[@]} == 0 ]] || { fail "Missing development libraries: ${missing[*]}"; exit 1; }
     if [[ $mode == build ]]; then
         build_stage "$tmp" "$script_dir" "$tmp/GoodixEngineAdapter.dll"
-        mkdir -- "$output"
-        cp -R -- "$tmp/stage/." "$output/"
+        publish_build_output "$tmp/stage" "$output"
         echo "Staged under $output/opt/goodix-libfprint. Nothing installed or restarted. See README for service integration."
         return
     fi
@@ -284,7 +336,7 @@ main() (
     daemon_user=$(systemctl show fprintd.service -p User --value)
     [[ -z $daemon_user || $daemon_user == root ]] || { fail "fprintd must run as root; found User=$daemon_user. No USB permissions changed."; exit 1; }
     build_stage "$tmp" "$script_dir" "$tmp/GoodixEngineAdapter.dll"
-    sudo bash -c "$(declare -f fail install_files); install_files \"\$@\"" bash "$tmp/stage/opt/goodix-libfprint" "$prefix" "$dropdir"
+    sudo bash -c "$(declare -f fail check_install_destinations install_files); install_files \"\$@\"" bash "$tmp/stage/opt/goodix-libfprint" "$prefix" "$dropdir"
     echo "Installed private libfprint and DLL under $prefix; added $dropdir/90-goodix.conf."
     echo 'No global library replacement, USB permission changes, PAM changes, or automatic service restart.'
     echo 'No --no-timeout override: daemon idle-exit may discard parked TLS sessions.'
