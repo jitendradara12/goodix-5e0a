@@ -111,6 +111,38 @@ class TestActivationTiming(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backward timestamp"):
             analyze([line(2, "start verification device 0"), line(1, "Running command: 0x32")])
 
+    def test_boot_boundary_does_not_join_attempts_under_reused_pids(self):
+        rows = analyze([
+            line(0, "start verification device 0"),
+            line(1, "start enrollment device 0", pid=99),
+            line(2, "Running command: 0xd6"),
+            "-- Boot 7c93914a9012487fac4a70cd436a3303 --\n",
+            line(3, "Completed command: 0x00"),
+            line(4, "Running command: 0x32"),
+            line(5, "Running command: 0x32", pid=99),
+            line(6, "start verification device 0"),
+            line(8, "Running command: 0x32"),
+        ])
+        self.assertEqual([row["status"] for row in rows], [
+            "incomplete:boot-boundary", "incomplete:boot-boundary", "finger-wait-command-sent",
+        ])
+        self.assertEqual([row["end_line"] for row in rows], [3, 2, 9])
+        self.assertIsNone(rows[0]["commands"][0]["to_completion_ms"])
+        self.assertIsNone(rows[1]["to_finger_wait_sent_ms"])
+        self.assertEqual(summary(rows), {
+            "unknown": {"n": 1, "min_ms": 2, "median_ms": 2, "max_ms": 2},
+        })
+
+    def test_wall_clock_can_restart_at_boot_boundary(self):
+        rows = analyze([
+            line(3, "start enrollment device 0"),
+            "-- Boot 7c93914a9012487fac4a70cd436a3303 --\n",
+            line(0, "start verification device 0"),
+            line(1, "Running command: 0x32"),
+        ])
+        self.assertEqual(rows[0]["status"], "incomplete:boot-boundary")
+        self.assertEqual(rows[1]["to_finger_wait_sent_ms"], 1)
+
     def test_midnight_and_single_digit_day(self):
         rows = analyze([
             "Sep  9 23:59:59.999000 host fprintd[12]: start verification device 0\n",
