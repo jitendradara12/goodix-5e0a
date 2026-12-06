@@ -72,22 +72,32 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((root / "enrolled-print").read_text(), "keep")
 
     def test_existing_destinations_and_symlinks_are_refused(self):
-        for existing in ("prefix", "dropins", "symlink"):
+        for existing in ("prefix", "prefix-symlink", "dropin-dir-symlink", "dropin-dir-file"):
             with self.subTest(existing=existing), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "stage").mkdir()
-                if existing == "symlink":
+                if existing == "prefix-symlink":
                     (root / "prefix").symlink_to(root / "absent")
+                elif existing == "dropin-dir-symlink":
+                    (root / "elsewhere").mkdir()
+                    (root / "dropins").symlink_to(root / "elsewhere", target_is_directory=True)
+                elif existing == "dropin-dir-file":
+                    (root / "dropins").write_text("keep")
                 else:
-                    (root / existing).mkdir()
-                    (root / existing / "user-file").write_text("keep")
+                    (root / "prefix").mkdir()
+                    (root / "prefix/user-file").write_text("keep")
                 result = self.run_functions('install_files "$1" "$2" "$3"',
                                             root / "stage", root / "prefix", root / "dropins")
                 self.assertNotEqual(result.returncode, 0)
-                if existing == "symlink":
+                if existing == "prefix-symlink":
                     self.assertTrue((root / "prefix").is_symlink())
+                elif existing == "dropin-dir-symlink":
+                    self.assertTrue((root / "dropins").is_symlink())
+                    self.assertEqual(list((root / "elsewhere").iterdir()), [])
+                elif existing == "dropin-dir-file":
+                    self.assertEqual((root / "dropins").read_text(), "keep")
                 else:
-                    self.assertEqual((root / existing / "user-file").read_text(), "keep")
+                    self.assertEqual((root / "prefix/user-file").read_text(), "keep")
 
     def test_failed_copy_or_reload_rolls_back_only_new_paths(self):
         for failure in ('cp() { touch "${@: -1}/partial-copy"; return 1; };',
@@ -102,6 +112,112 @@ class InstallerTests(unittest.TestCase):
                 self.assertFalse((root / "prefix").exists())
                 self.assertFalse((root / "dropins").exists())
                 self.assertEqual((root / "unrelated").read_text(), "keep")
+
+    def test_existing_dropin_directory_survives_install_and_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+            stage.mkdir()
+            dropins.mkdir()
+            unrelated = dropins / "other.conf"
+            unrelated.write_text("keep")
+            result = self.run_functions('install_files "$1" "$2" "$3"',
+                                        stage, prefix, dropins)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(unrelated.read_text(), "keep")
+            unrelated.unlink()  # A pre-existing directory survives even if now empty.
+            result = self.run_functions('uninstall_files "$1" "$2"', prefix, dropins)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(prefix.exists())
+            self.assertEqual(list(dropins.iterdir()), [])
+
+    def test_existing_dropin_and_symlink_are_never_overwritten(self):
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+                stage.mkdir()
+                dropins.mkdir()
+                existing = dropins / "90-goodix.conf"
+                if symlink:
+                    existing.symlink_to(root / "absent")
+                else:
+                    existing.write_text("keep")
+                result = self.run_functions('install_files "$1" "$2" "$3"',
+                                            stage, prefix, dropins)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(prefix.exists())
+                if symlink:
+                    self.assertEqual(existing.readlink(), root / "absent")
+                else:
+                    self.assertEqual(existing.read_text(), "keep")
+
+    def test_reload_failure_preserves_preexisting_dropin_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+            stage.mkdir()
+            dropins.mkdir()
+            unrelated = dropins / "other.conf"
+            unrelated.write_text("keep")
+            result = self.run_functions(
+                'systemctl() { [ -f "$dropin" ] && { echo induced-reload-failure >&2; return 1; }; return 0; }; '
+                'dropin="$3/90-goodix.conf"; install_files "$1" "$2" "$3"',
+                stage, prefix, dropins,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("induced-reload-failure", result.stderr)
+            self.assertFalse(prefix.exists())
+            self.assertEqual(list(dropins.iterdir()), [unrelated])
+            self.assertEqual(unrelated.read_text(), "keep")
+
+    def test_install_losing_dropin_creation_race_preserves_other_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+            stage.mkdir()
+            dropins.mkdir()
+            result = self.run_functions(
+                'ln() { printf "%s\\n" "first writer" > "${@: -1}"; command ln "$@"; }; '
+                'install_files "$1" "$2" "$3"',
+                stage, prefix, dropins,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(prefix.exists())
+            self.assertEqual(list(dropins.iterdir()), [dropins / "90-goodix.conf"])
+            self.assertEqual((dropins / "90-goodix.conf").read_text(), "first writer\n")
+
+    def test_interrupt_immediately_after_link_rolls_back_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+            stage.mkdir()
+            result = self.run_functions(
+                'ln() { command ln "$@"; kill -TERM "$BASHPID"; }; '
+                'install_files "$1" "$2" "$3"',
+                stage, prefix, dropins,
+            )
+            self.assertEqual(result.returncode, 143, result.stderr)
+            self.assertFalse(prefix.exists())
+            self.assertFalse(dropins.exists())
+
+    def test_uninstall_removes_empty_owned_directory_from_v1_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefix, dropins = (root / name for name in ("prefix", "dropins"))
+            prefix.mkdir()
+            dropins.mkdir()
+            marker = "goodix-5e0a private install v1"
+            (prefix / ".goodix-install").write_text(f"{marker}\n")
+            (dropins / "90-goodix.conf").write_text(
+                f"# {marker}\n[Service]\n"
+                f"Environment=LD_LIBRARY_PATH={prefix}/lib\n"
+                f"Environment=GOODIX_ENGINE_DLL_PATH={prefix}/GoodixEngineAdapter.dll\n"
+            )
+            result = self.run_functions('uninstall_files "$1" "$2"', prefix, dropins)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(prefix.exists())
+            self.assertFalse(dropins.exists())
 
     def test_uninstall_refuses_changed_ownership_records(self):
         for changed in ("prefix/.goodix-install", "dropins/90-goodix.conf"):
@@ -158,6 +274,78 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("--prefix=/opt/goodix-libfprint", args)
             self.assertIn("-Dudev_rules=disabled", args)
             self.assertEqual((root / "stage/opt/goodix-libfprint/GoodixEngineAdapter.dll").read_bytes(), b"fixture")
+
+    def test_build_only_failed_output_copy_allows_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dll = root / "input.dll"
+            dll.write_bytes(b"fixture")
+            output = root / "output tree"
+            mocked_build = r'''
+                cd "$1"
+                uname() { printf 'x86_64\n'; }
+                pkg-config() { :; }
+                meson() { :; }
+                ninja() { :; }
+                gcc() { :; }
+                g++() { :; }
+                sudo() { echo 'Unexpected privilege escalation' >&2; return 1; }
+                build_stage() {
+                    mkdir -p "$1/stage/opt/goodix-libfprint"
+                    command cp "$3" "$1/stage/opt/goodix-libfprint/GoodixEngineAdapter.dll"
+                }
+                cp() {
+                    if [[ "$1" == -R && "$FAIL_OUTPUT_COPY" == true ]]; then
+                        touch "${@: -1}/partial-copy"
+                        echo "induced-copy-failure" >&2
+                        return 1
+                    fi
+                    command cp "$@"
+                }
+                main --dll ./input.dll --build-only './output tree/'
+            '''
+            result = self.run_functions("FAIL_OUTPUT_COPY=true; " + mocked_build, root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("induced-copy-failure", result.stderr)
+            self.assertEqual(list(root.iterdir()), [dll])
+            result = self.run_functions("FAIL_OUTPUT_COPY=false; " + mocked_build, root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (output / "opt/goodix-libfprint/GoodixEngineAdapter.dll").read_bytes(),
+                b"fixture",
+            )
+            self.assertEqual(set(root.iterdir()), {dll, output})
+
+    def test_publish_keeps_destination_created_during_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "candidate").write_text("staged output")
+            output = root / "output"
+            result = self.run_functions(
+                'mv() { mkdir -- "${@: -1}"; printf "keep" > "${@: -1}/other"; command mv "$@"; }; '
+                'publish_build_output "$1" "$2"',
+                stage, output,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((output / "other").read_text(), "keep")
+            self.assertEqual(list(output.iterdir()), [output / "other"])
+            self.assertEqual(set(root.iterdir()), {stage, output})
+
+    def test_publish_preserves_newlines_in_output_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "candidate").write_text("staged output")
+            parent = root / "parent\n"
+            parent.mkdir()
+            output = parent / "output\n"
+            result = self.run_functions('publish_build_output "$1" "$2"', stage, str(output) + "//")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(parent.iterdir()), [output])
+            self.assertEqual((output / "candidate").read_text(), "staged output")
 
 
 if __name__ == "__main__":
