@@ -102,7 +102,7 @@ def analyze(lines, source="<input>"):
         line = line.rstrip("\n")
         match = LINE.match(line)
         if not match:
-            if BOOT_BOUNDARY.fullmatch(line):
+            if line == "-- Reboot --" or BOOT_BOUNDARY.fullmatch(line):
                 for key in list(active):
                     finish(key, "incomplete:boot-boundary")
                 previous.clear()

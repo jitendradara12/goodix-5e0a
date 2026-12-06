@@ -133,6 +133,15 @@ class TestActivationTiming(unittest.TestCase):
             "unknown": {"n": 1, "min_ms": 2, "median_ms": 2, "max_ms": 2},
         })
 
+    def test_legacy_reboot_separator_ends_open_attempt(self):
+        rows = analyze([
+            line(0, "start verification device 0"),
+            "-- Reboot --\n",
+            line(7, "Running command: 0x32"),
+        ])
+        self.assertEqual(rows[0]["status"], "incomplete:boot-boundary")
+        self.assertEqual(summary(rows), {})
+
     def test_wall_clock_can_restart_at_boot_boundary(self):
         rows = analyze([
             line(3, "start enrollment device 0"),
