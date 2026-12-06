@@ -19,7 +19,7 @@ alternated across seven pairs. Values below are microseconds per frame.
 | 7 | 506.03 | 466.46 | 604.46 | 170.29 |
 | Median | 514.58 | 387.38 | 522.10 | 155.19 |
 
-Median CPU time fell 24.7% with GCC and 70.3% with Clang. Four frames at
+Median elapsed time per frame fell 24.7% with GCC and 70.3% with Clang. Four frames at
 those median rates would save about 0.51 ms and 1.47 ms respectively. These
 measurements cover normalization on the Cloud CPU. End-to-end timing and
 compatibility with existing enrollments remain to be verified on the laptop.
