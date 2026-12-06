@@ -333,6 +333,20 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(list(output.iterdir()), [output / "other"])
             self.assertEqual(set(root.iterdir()), {stage, output})
 
+    def test_publish_preserves_newlines_in_output_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            (stage / "candidate").write_text("staged output")
+            parent = root / "parent\n"
+            parent.mkdir()
+            output = parent / "output\n"
+            result = self.run_functions('publish_build_output "$1" "$2"', stage, str(output) + "//")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(parent.iterdir()), [output])
+            self.assertEqual((output / "candidate").read_text(), "staged output")
+
 
 if __name__ == "__main__":
     unittest.main()

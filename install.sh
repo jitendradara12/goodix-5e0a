@@ -118,10 +118,13 @@ build_stage() (
 publish_build_output() (
     set -euo pipefail
     local stage=$1 output=$2 staging
-    local parent name
-    parent="$(dirname -- "$output")"
-    name="$(basename -- "$output")"
-    output="$parent/$name"
+    local parent
+    # Trim trailing slashes without losing newlines in path components.
+    while [[ $output != / && $output == */ ]]; do
+        output=${output%/}
+    done
+    [[ $output == */* ]] || output=./$output
+    parent=${output%/*}
     staging="$(mktemp -d -- "$parent/.goodix-build.XXXXXXXXXX")"
     trap 'rm -rf -- "$staging"' EXIT
     trap 'exit 130' INT
