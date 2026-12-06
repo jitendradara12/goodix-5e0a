@@ -6,63 +6,105 @@ SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/native-lane.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
 export FIXTURE_ROOT="$SANDBOX"
 mkdir -p "$SANDBOX/tools" "$SANDBOX/output/bin"
-cat > "$SANDBOX/tools/nix-build" <<'EOF'
+cat > "$SANDBOX/tools/nix-build" <<'STUB'
 #!/bin/sh
-touch "$FIXTURE_ROOT/build-called"
-[ "$FIXTURE_MODE" != build-error ] || exit 23
-if [ "$FIXTURE_MODE" = missing ]; then
+case "$1" in
+    */native-harness.nix) lane=native ;;
+    */suspend-harness.nix) lane=suspend ;;
+    *) exit 22 ;;
+esac
+echo "$lane" >> "$FIXTURE_ROOT/builds"
+[ "$FIXTURE_MODE" != "$lane-error" ] || exit 23
+if [ "$FIXTURE_MODE" = "$lane-missing" ]; then
     echo "$FIXTURE_ROOT/missing"
 else
     echo "$FIXTURE_ROOT/output"
 fi
-EOF
-cat > "$SANDBOX/tools/nix-instantiate" <<'EOF'
+STUB
+cat > "$SANDBOX/tools/nix-instantiate" <<'STUB'
 #!/bin/sh
 exit 0
-EOF
-cat > "$SANDBOX/tools/python3" <<'EOF'
+STUB
+cat > "$SANDBOX/tools/python3" <<'STUB'
 #!/bin/sh
 touch "$FIXTURE_ROOT/tests-called"
 if [ "$GOODIX_NATIVE_TESTS" = required ]; then
     [ "$GOODIX_NATIVE_HARNESS" = "$FIXTURE_ROOT/output/bin/test_ssm_teardown" ] || exit 42
     "$GOODIX_NATIVE_HARNESS" || exit 43
+else
+    [ -z "${GOODIX_NATIVE_HARNESS+x}" ] || exit 44
 fi
-printf 'test_fixture ... ok\nRan 1 test in 0.001s\nOK\n'
-EOF
-printf '#!/bin/sh\nexit 0\n' > "$SANDBOX/output/bin/test_ssm_teardown"
-chmod +x "$SANDBOX/tools/"* "$SANDBOX/output/bin/test_ssm_teardown"
-run_fixture() {
-    rm -f "$SANDBOX/build-called" "$SANDBOX/tests-called"
-    rc=0
-    FIXTURE_MODE="$1" GOODIX_NATIVE_TESTS="$2" GOODIX_NATIVE_HARNESS=/stale/binary \
-        PATH="$SANDBOX/tools:$PATH" bash "$ROOT/tests/run_all_tests.sh" > "$SANDBOX/out.log" 2>&1 || rc=$?
-}
-for mode in build-error missing; do
-    run_fixture "$mode" required
-    test "$rc" -ne 0
-    test -f "$SANDBOX/build-called"
-    test ! -f "$SANDBOX/tests-called"
-    echo "ok: required lane stops on $mode, ignoring inherited harness"
+if [ "$GOODIX_SUSPEND_TESTS" = required ]; then
+    [ "$GOODIX_SUSPEND_HARNESS" = "$FIXTURE_ROOT/output/bin/test_suspend_recovery" ] || exit 45
+    [ "$GOODIX_SUSPEND_DISPATCH_HARNESS" = "$FIXTURE_ROOT/output/bin/test_idle_suspend_dispatch" ] || exit 46
+    "$GOODIX_SUSPEND_HARNESS" && "$GOODIX_SUSPEND_DISPATCH_HARNESS" || exit 47
+else
+    [ -z "${GOODIX_SUSPEND_HARNESS+x}${GOODIX_SUSPEND_DISPATCH_HARNESS+x}" ] || exit 48
+fi
+STUB
+for binary in test_ssm_teardown test_suspend_recovery test_idle_suspend_dispatch; do
+    printf '#!/bin/sh\nexit 0\n' > "$SANDBOX/output/bin/$binary"
 done
-run_fixture success required
+chmod +x "$SANDBOX/tools/"* "$SANDBOX/output/bin/"*
+
+run_fixture() {
+    rm -f "$SANDBOX/builds" "$SANDBOX/tests-called"
+    rc=0
+    FIXTURE_MODE="$1" GOODIX_NATIVE_TESTS="$2" GOODIX_SUSPEND_TESTS="$3" \
+        GOODIX_NATIVE_HARNESS=/stale/native GOODIX_SUSPEND_HARNESS=/stale/suspend \
+        GOODIX_SUSPEND_DISPATCH_HARNESS=/stale/dispatch PATH="$SANDBOX/tools:$PATH" \
+        bash "$ROOT/tests/run_all_tests.sh" > "$SANDBOX/out.log" 2>&1 || rc=$?
+}
+
+for lane in native suspend; do
+    for failure in error missing; do
+        run_fixture "$lane-$failure" required required
+        test "$rc" -ne 0
+        grep -qx "$lane" "$SANDBOX/builds"
+        test ! -f "$SANDBOX/tests-called"
+        echo "ok: required lane stops on $lane build $failure, ignoring inherited harnesses"
+    done
+done
+
+run_fixture success required required
 test "$rc" -eq 0
-test -f "$SANDBOX/build-called"
+test "$(cat "$SANDBOX/builds")" = $'native\nsuspend'
 test -f "$SANDBOX/tests-called"
-echo 'ok: required lane passes newly built executable to tests'
+echo 'ok: required lane builds each harness once and passes every executable to tests'
+
+mv "$SANDBOX/output/bin/test_idle_suspend_dispatch" "$SANDBOX/dispatch"
+run_fixture success required required
+test "$rc" -ne 0
+test ! -f "$SANDBOX/tests-called"
+mv "$SANDBOX/dispatch" "$SANDBOX/output/bin/test_idle_suspend_dispatch"
+echo 'ok: incomplete suspend pair fails before discovery'
+
 printf '#!/bin/sh\nexit 7\n' > "$SANDBOX/output/bin/test_ssm_teardown"
-run_fixture success required
+run_fixture success required required
 test "$rc" -ne 0
 test -f "$SANDBOX/tests-called"
 echo 'ok: native execution failure fails the required lane'
-run_fixture build-error skip
+
+run_fixture native-error skip skip
 test "$rc" -eq 0
-test ! -f "$SANDBOX/build-called"
+test ! -f "$SANDBOX/builds"
 grep -q 'SKIP native harness (explicit' "$SANDBOX/out.log"
-echo 'ok: optional skip is explicit and does not build'
-run_fixture success invalid
-test "$rc" -ne 0
-test ! -f "$SANDBOX/tests-called"
-echo 'ok: invalid native mode fails'
+grep -q 'SKIP suspend harnesses (explicit' "$SANDBOX/out.log"
+echo 'ok: optional skips are explicit and do not build'
+
+run_fixture native-error skip required
+test "$rc" -eq 0
+test "$(cat "$SANDBOX/builds")" = suspend
+echo 'ok: suspend-only mode builds and runs independently'
+
+for modes in 'invalid required' 'required invalid'; do
+    read -r native_mode suspend_mode <<< "$modes"
+    run_fixture success "$native_mode" "$suspend_mode"
+    test "$rc" -ne 0
+    test ! -f "$SANDBOX/builds"
+    test ! -f "$SANDBOX/tests-called"
+    echo "ok: invalid mode fails before either build ($modes)"
+done
 
 # Check the real unittest gate, not just the runner stubs above.
 cd "$ROOT"

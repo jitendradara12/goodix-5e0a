@@ -1,7 +1,7 @@
 # Native software tests
 
 On x86_64 Linux, install Nix with a working `<nixpkgs>` channel or `NIX_PATH`,
-plus Bash and Python 3. The suite uses Python's standard library. No sensor,
+plus Bash, coreutils `timeout`, and Python 3. The suite uses Python's standard library. No sensor,
 root access, fprintd, or suspend is needed. Nix needs access to its daemon/store
 and network access for sources and dependencies not already cached.
 
@@ -13,11 +13,12 @@ bash tests/fixtures/native_lane/run_check.sh
 bash tests/run_all_tests.sh
 ```
 
-The runner defaults to `GOODIX_NATIVE_TESTS=required`. It builds the fake-device
-C harness before discovery and fails if the build fails or the executable is
-missing. It never uses `/tmp/test_ssm_teardown` or `/tmp/libfprint-goodix` for
-this lane. Other tests may explicitly skip checks of external developer trees.
-The summary counts skips separately from executed/passed tests.
+The runner defaults to required native and suspend checks. It builds each set
+of C harnesses once before discovery and fails if a build fails, an executable
+is missing, or a required unittest case does not pass. It uses binaries from
+the current checkout's Nix builds. The summary counts whole skipped cases
+separately. A case with skipped subtests counts as executed and its skips are
+listed in the unittest output.
 
 `scripts/native-harness.nix` reuses `libfprint-goodix.nix`: its fixed upstream
 revision/hash, repository patch, Meson options, compiler and dependencies
