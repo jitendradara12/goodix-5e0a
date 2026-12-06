@@ -56,6 +56,8 @@ typedef struct _GoodixTlsServer
 gboolean goodix_tls_server_init (GoodixTlsServer *self,
                                  GError         **error);
 
+gboolean goodix_tls_finish_accept (GoodixTlsServer *self);
+
 /**
  * @brief Read a message from the server side of the TLS connection.
  *  i.e. decrypt the message last written with goodix_tls_client_write()

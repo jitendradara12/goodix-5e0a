@@ -50,7 +50,7 @@ class TestF86TlsEstablishedAck(unittest.TestCase):
         self.assertIn("Ticket 86", self.on_body)
         self.assertIn("if (error)", self.on_body)
         self.assertIn("fp_err (\"failed to send TLS established: %s\", error->message);", self.on_body)
-        self.assertIn("((GoodixNoneCallback) priv->tls_ready_callback->callback)(\n        dev, priv->tls_ready_callback->user_data, error);", self.on_body)
+        self.assertIn("goodix_tls_complete (dev, error);", self.on_body)
 
 
 if __name__ == "__main__":

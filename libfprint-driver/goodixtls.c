@@ -203,7 +203,17 @@ goodix_tls_init_serve (void *me)
                  SSL_get_cipher_name (self->ssl_layer),
                  SSL_get_version (self->ssl_layer));
     }
-  return NULL;
+  return GINT_TO_POINTER (retr == 1);
+}
+
+gboolean
+goodix_tls_finish_accept (GoodixTlsServer *self)
+{
+  void *accepted;
+  if (!self->serve_thread || pthread_join (self->serve_thread, &accepted) != 0)
+    return FALSE;
+  self->serve_thread = 0;
+  return GPOINTER_TO_INT (accepted);
 }
 
 gboolean
@@ -295,10 +305,16 @@ goodix_tls_server_init (GoodixTlsServer *self, GError **error)
   self->client_fd = socks[1];
 
   struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-  setsockopt (self->sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
-  setsockopt (self->sock_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
-  setsockopt (self->client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
-  setsockopt (self->client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
+  if (setsockopt (self->sock_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv)) < 0 ||
+      setsockopt (self->sock_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv)) < 0 ||
+      setsockopt (self->client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv)) < 0 ||
+      setsockopt (self->client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv)) < 0)
+    {
+      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
+                   "Failed to set TLS socket timeout: %s", g_strerror (errno));
+      goodix_tls_server_deinit (self, NULL);
+      return FALSE;
+    }
 
   self->ssl_layer = SSL_new (self->ssl_ctx);
   if (!self->ssl_layer)
@@ -314,7 +330,13 @@ goodix_tls_server_init (GoodixTlsServer *self, GError **error)
       return FALSE;
     }
   SSL_set_app_data (self->ssl_layer, self);
-  SSL_set_fd (self->ssl_layer, self->sock_fd);
+  if (SSL_set_fd (self->ssl_layer, self->sock_fd) != 1)
+    {
+      if (error)
+        *error = err_from_ssl ();
+      goodix_tls_server_deinit (self, NULL);
+      return FALSE;
+    }
 
   if (pthread_create (&self->serve_thread, 0, goodix_tls_init_serve, self) != 0)
     {
