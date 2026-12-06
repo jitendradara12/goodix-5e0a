@@ -41,9 +41,10 @@ for bandpass_cc in gcc clang; do
 done
 ```
 
-Both compilers passed all three test groups. The groups compare exact float
-box means, normalized bytes, acceptance status and residual extrema over
-clipped edges, contact boundaries and 4,096 deterministic synthetic frames.
+Both compilers passed all three test groups. One fractional frame matched
+the scalar box means at every pixel for both radii, including clipped edges.
+Contact-boundary and corner fixtures and 4,096 deterministic synthetic frames
+matched the scalar normalized bytes, acceptance status and residual extrema.
 Reversing the per-pixel column addition order in a temporary copy caused
 the clipped-window test to fail as expected.
 

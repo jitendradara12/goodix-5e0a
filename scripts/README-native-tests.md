@@ -34,8 +34,9 @@ enrollment, verification and gallery calls, buffer lifetime, gallery error
 cleanup and the existing positive-score match decision. No DLL or sensor is used.
 
 `test_bandpass` compares the production filter with the historical scalar
-implementation. It checks exact box means, output bytes, acceptance status and
-residual extrema on clipped edges and 4,096 deterministic synthetic frames.
+implementation. One fractional frame checks the exact box means at every pixel
+for both radii, including clipped edges. Edge fixtures and 4,096 deterministic
+synthetic frames check output bytes, acceptance status and residual extrema.
 With a C compiler and GLib development headers, you can run this test and its
 optional CPU benchmark independently of Nix.
 
