@@ -12,6 +12,12 @@ in driver.overrideAttrs (old: {
       libfprint/libfprint-private.a libfprint/libnbis.a \
       -Llibfprint -Wl,-rpath,$out/lib -lfprint-2 \
       $(pkg-config --cflags --libs gio-2.0 gusb) -lm
+    $CC -o test_tls_rejection \
+      ${../tests/tier5_adversarial/test_tls_rejection_c.c} \
+      -I.. -I../libfprint -I. -Ilibfprint \
+      libfprint/libfprint-drivers.a libfprint/libfprint-private.a libfprint/libnbis.a \
+      -Llibfprint -Wl,-rpath,$out/lib -lfprint-2 \
+      $(pkg-config --cflags --libs gio-2.0 gusb openssl) -lm
     $CC -Wall -Wextra -Werror -o test_protocol \
       ${../tests/tier5_adversarial/test_protocol_c.c} \
       ../libfprint/drivers/goodixtls/goodix_proto.c \
@@ -24,6 +30,7 @@ in driver.overrideAttrs (old: {
   checkPhase = ''
     runHook preCheck
     LD_LIBRARY_PATH="$PWD/libfprint" ./test_ssm_teardown
+    LD_LIBRARY_PATH="$PWD/libfprint" ./test_tls_rejection
     ./test_protocol
     ./test_milan_raster
     runHook postCheck

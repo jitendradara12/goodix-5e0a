@@ -273,10 +273,22 @@ activate_run_state (FpiSsm *ssm, FpDevice *dev)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
 
+  guint generation = goodix_activation_gen_get (dev);
+  if (fpi_ssm_get_cur_state (ssm) == ACTIVATE_READ_AND_NOP)
+    fpi_ssm_set_data (ssm, GUINT_TO_POINTER (generation), NULL);
+  else if (GPOINTER_TO_UINT (fpi_ssm_get_data (ssm)) != generation)
+    {
+      fpi_ssm_mark_failed (ssm, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                     "Activation claim ended"));
+      return;
+    }
+
   /* Ticket 40: READ_AND_NOP starts read loop; skips middle states on warm path. */
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case ACTIVATE_READ_AND_NOP:
+      /* Re-arm park eligibility only after this handshake and chip enable. */
+      self->warm_ok = FALSE;
       goodix_start_read_loop (dev);
       goodix_send_nop (dev, goodixtls5xx_check_none, ssm);
       break;
@@ -337,7 +349,7 @@ on_chip_enabled (FpDevice *dev, gpointer user_data, GError *error)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
 
-  if (user_data && GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
+  if (GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
     {
       fp_dbg ("dropping stale on_chip_enabled completion");
       if (error)
@@ -386,8 +398,7 @@ goodix5e0a_warm_fresh (FpDevice *dev)
         return FALSE;
     }
 
-  return self->warm_ok
-         && self->warm_boot_seq == goodix_boot_seq_get (dev)
+  return self->warm_boot_seq == goodix_boot_seq_get (dev)
          && (g_get_monotonic_time () - self->last_clean_mono) < GOODIX_5E0A_WARM_TTL_US;
 }
 
@@ -468,7 +479,8 @@ on_parked_health_reply (FpDevice *dev, gpointer user_data, GError *error)
           self->warm_ok = FALSE;
           self->warm_down_reason = "transport-miss";
         }
-      /* Ticket 40: crypto-grade miss — retry via warm activation if fresh */
+      /* The probe claimed a chip-enabled park. Its MCU config may still be
+       * fresh even though TLS must be rebuilt. */
       else if (goodix5e0a_warm_fresh (dev))
         {
           goodix5e0a_log_warm_taken (dev);
@@ -484,7 +496,7 @@ on_parked_health_reply (FpDevice *dev, gpointer user_data, GError *error)
              (g_get_monotonic_time () - self->tls_parked_at) / (gdouble) G_USEC_PER_SEC,
              gen);
   fp_dbg ("parked TLS session healthy, confirming chip enable");
-  goodix_send_enable_chip (dev, TRUE, on_chip_enabled, NULL);
+  goodix_send_enable_chip (dev, TRUE, on_chip_enabled, user_data);
 }
 
 /* Ticket 48: config upload callback used after TLS succeeds (cold path).
@@ -493,7 +505,7 @@ static void
 on_post_tls_config_uploaded (FpDevice *dev, gboolean success,
                              gpointer user_data, GError *error)
 {
-  if (user_data && GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
+  if (GPOINTER_TO_UINT (user_data) != goodix_activation_gen_get (dev))
     {
       fp_dbg ("dropping stale on_post_tls_config_uploaded completion");
       if (error)
@@ -585,6 +597,12 @@ activate_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   FpiDeviceGoodixTls5e0a *self = FPI_DEVICE_GOODIXTLS5E0A (dev);
 
+  if (GPOINTER_TO_UINT (fpi_ssm_get_data (ssm)) != goodix_activation_gen_get (dev))
+    {
+      g_clear_error (&error);
+      return;
+    }
+
   G_DEBUG_HERE ();
   if (!error)
     {
@@ -632,6 +650,7 @@ dev_activate (FpImageDevice *img_dev)
 
   /* Ticket 40: each claim gets exactly one silent warm-to-full retry. */
   self->warm_retried = FALSE;
+  goodix_session_mark_dirty (dev);
 
   if (self->tls_parked && self->tls_parked_boot > 0)
     {
@@ -640,7 +659,7 @@ dev_activate (FpImageDevice *img_dev)
         park_suspended = TRUE;
     }
 
-  if (self->tls_parked && self->tls_parked_gen == pre_gen
+  if (self->tls_parked && self->warm_ok && self->tls_parked_gen == pre_gen
       && goodix_tls_is_alive (dev)
       && !park_suspended
       && (now_boot - self->tls_parked_boot) < GOODIX_5E0A_TLS_PARK_TTL_US
@@ -652,6 +671,9 @@ dev_activate (FpImageDevice *img_dev)
       /* Ticket 38 reuse attempt: claim the park now so the probe's fallback
        * below can never loop back into this branch. */
       self->tls_parked = FALSE;
+      /* A cancelled health probe must not re-park the session. Only a
+       * successful chip enable can make this claim eligible to park. */
+      self->warm_ok = FALSE;
       self->scan_ssm = NULL;
       self->down_timeout = NULL;
       fp_dbg ("5e0a parked TLS session candidate fresh, health-checking (gen=%u)", new_gen);
@@ -697,7 +719,7 @@ dev_activate (FpImageDevice *img_dev)
     }
 
   /* Ticket 40 warm fast path (branch 2): reuse config on warm device. */
-  if (goodix5e0a_warm_fresh (dev))
+  if (self->warm_ok && goodix5e0a_warm_fresh (dev))
     {
       goodix5e0a_log_warm_taken (dev);
       goodix5e0a_start_warm_activation (dev);
