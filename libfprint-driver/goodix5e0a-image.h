@@ -10,21 +10,30 @@
 
 /* Mean over a (2r+1)x(2r+1) window, clipped at the frame edges. */
 static void
-goodix5e0a_box_mean (const float *in, float *out, int W, int H, int r)
+goodix5e0a_box_mean (const float *in, float *out, int r)
 {
-  for (int y = 0; y < H; y++)
-    for (int x = 0; x < W; x++)
-      {
-        float sum = 0.0f;
-        guint count = 0;
-        for (int yy = MAX (0, y - r); yy <= MIN (H - 1, y + r); yy++)
-          for (int xx = MAX (0, x - r); xx <= MIN (W - 1, x + r); xx++)
-            {
-              sum += in[yy * W + xx];
-              count++;
-            }
-        out[y * W + x] = sum / count;
-      }
+  const int width = GOODIX_5E0A_WIDTH, height = GOODIX_5E0A_HEIGHT;
+
+  for (int y = 0; y < height; y++)
+    {
+      const int first_y = MAX (0, y - r);
+      const int last_y = MIN (height - 1, y + r);
+      const int rows = last_y - first_y + 1;
+      float sums[GOODIX_5E0A_WIDTH] = { 0 };
+
+      /* Adjacent output columns are independent. For each column, add samples
+       * in the original top-to-bottom, left-to-right order to preserve rounding. */
+      for (int yy = first_y; yy <= last_y; yy++)
+        for (int dx = -r; dx <= r; dx++)
+          for (int x = MAX (0, -dx); x < MIN (width, width - dx); x++)
+            sums[x] += in[yy * width + x + dx];
+
+      for (int x = 0; x < width; x++)
+        {
+          const int columns = MIN (width - 1, x + r) - MAX (0, x - r) + 1;
+          out[y * width + x] = sums[x] / (columns * rows);
+        }
+    }
 }
 
 static gboolean
@@ -34,7 +43,6 @@ goodix5e0a_normalize_raw_frame (const guint16 *pix, guint8 *out_norm,
   if (!pix || !out_norm)
     return FALSE;
 
-  const int W = GOODIX_5E0A_WIDTH, H = GOODIX_5E0A_HEIGHT;
   guint active = 0;
 
   for (int i = 0; i < GOODIX_5E0A_FRAME_SIZE; i++)
@@ -59,8 +67,8 @@ goodix5e0a_normalize_raw_frame (const guint16 *pix, guint8 *out_norm,
 
   for (int i = 0; i < GOODIX_5E0A_FRAME_SIZE; i++)
     raw[i] = pix[i];
-  goodix5e0a_box_mean (raw, smooth, W, H, GOODIX_5E0A_BANDPASS_SMOOTH_RADIUS);
-  goodix5e0a_box_mean (smooth, background, W, H, GOODIX_5E0A_BANDPASS_BACKGROUND_RADIUS);
+  goodix5e0a_box_mean (raw, smooth, GOODIX_5E0A_BANDPASS_SMOOTH_RADIUS);
+  goodix5e0a_box_mean (smooth, background, GOODIX_5E0A_BANDPASS_BACKGROUND_RADIUS);
 
   double sum_sq = 0.0;
   for (int i = 0; i < GOODIX_5E0A_FRAME_SIZE; i++)
