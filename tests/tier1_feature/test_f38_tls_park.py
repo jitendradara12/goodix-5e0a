@@ -142,7 +142,7 @@ class TestF38TlsPark(unittest.TestCase):
         self.assertIn("goodix5e0a_start_full_activation (dev);", cb)
         # success -> reuse line + chip-enable confirm, flag stays claimed
         self.assertIn("5e0a TLS session reused (parked %.1fs, gen=%u)", cb)
-        self.assertIn("goodix_send_enable_chip (dev, TRUE, on_chip_enabled, NULL);", cb)
+        self.assertIn("goodix_send_enable_chip (dev, TRUE, on_chip_enabled, user_data);", cb)
 
     def test_f_sync_fallback_reasons(self):
         """Void park at activate entry names expired/gen-mismatch, then full ladder."""
