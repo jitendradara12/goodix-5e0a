@@ -4,6 +4,7 @@
 No device access. Times are journal log intervals, not USB readiness measurements.
 Only explicit start verification/enrollment blocks are analyzed. The first 0x32
 Running command marker ends pre-touch timing, before any finger response.
+Journal boot separators end open attempts, even if the next boot reuses a PID.
 """
 
 import argparse
@@ -18,6 +19,7 @@ LINE = re.compile(
     r"^(?P<time>[A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2}\.\d{6}) "
     r"(?P<host>\S+) fprintd\[(?P<pid>\d+)\]: (?P<message>.*)$"
 )
+BOOT_BOUNDARY = re.compile(r"-- Boot [0-9a-fA-F]{32} --")
 COMMAND = re.compile(r"Running command: (0x[0-9a-fA-F]{2})$")
 MARKERS = {
     "candidate": "parked TLS session candidate fresh",
@@ -97,9 +99,14 @@ def analyze(lines, source="<input>"):
         results.append(row)
 
     for number, line in enumerate(lines, 1):
-        match = LINE.match(line.rstrip("\n"))
+        line = line.rstrip("\n")
+        match = LINE.match(line)
         if not match:
-            if re.search(r"fprintd\[\d+\]:", line):
+            if BOOT_BOUNDARY.fullmatch(line):
+                for key in list(active):
+                    finish(key, "incomplete:boot-boundary")
+                previous.clear()
+            elif re.search(r"fprintd\[\d+\]:", line):
                 raise ValueError(f"{source}:{number}: expected short-precise timestamp with six decimals")
             continue
         key = (match["host"], match["pid"])
