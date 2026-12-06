@@ -284,6 +284,7 @@ class InstallerTests(unittest.TestCase):
             mocked_build = r'''
                 cd "$1"
                 uname() { printf 'x86_64\n'; }
+                git() { :; }
                 pkg-config() { :; }
                 meson() { :; }
                 ninja() { :; }
