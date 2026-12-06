@@ -201,6 +201,45 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse(prefix.exists())
             self.assertFalse(dropins.exists())
 
+    def test_interrupt_during_install_setup_removes_only_owned_paths(self):
+        for interrupted in ("prefix", "dropins", "temp-dropin"):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stage, prefix, dropins = (root / name for name in ("stage", "prefix", "dropins"))
+                stage.mkdir()
+                if interrupted == "temp-dropin":
+                    dropins.mkdir()
+                    (dropins / "other.conf").write_text("keep")
+                result = self.run_functions(r'''
+                    interrupt_install() {
+                        local creator=$BASHPID installer_pid
+                        if (( BASH_SUBSHELL == 1 )); then
+                            installer_pid=$creator
+                        else
+                            read -r installer_pid <<< "$(ps -o ppid= -p "$creator")"
+                        fi
+                        kill -TERM "$installer_pid"
+                    }
+                    mkdir() {
+                        command mkdir "$@" || return
+                        if [[ ${!#} == */"$interrupt_at" ]]; then interrupt_install; fi
+                    }
+                    mktemp() {
+                        command mktemp "$@" || return
+                        if [[ $interrupt_at == temp-dropin ]]; then interrupt_install; fi
+                    }
+                    interrupt_at=$4
+                    install_files "$1" "$2" "$3"
+                ''', stage, prefix, dropins, interrupted)
+                self.assertEqual(result.returncode, 143, result.stderr)
+                expected = {stage, dropins} if interrupted == "temp-dropin" else {stage}
+                self.assertEqual(set(root.iterdir()), expected)
+                if interrupted == "temp-dropin":
+                    self.assertEqual(list(dropins.iterdir()), [dropins / "other.conf"])
+                    self.assertEqual((dropins / "other.conf").read_text(), "keep")
+                result = self.run_functions('install_files "$1" "$2" "$3"', stage, prefix, dropins)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_uninstall_removes_empty_owned_directory_from_v1_install(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -333,6 +372,26 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((output / "other").read_text(), "keep")
             self.assertEqual(list(output.iterdir()), [output / "other"])
             self.assertEqual(set(root.iterdir()), {stage, output})
+
+    def test_interrupt_during_build_setup_removes_staging_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            output = root / "output"
+            result = self.run_functions(r'''
+                mktemp() {
+                    local creator=$BASHPID publisher_pid
+                    command mktemp "$@" || return
+                    read -r publisher_pid <<< "$(ps -o ppid= -p "$creator")"
+                    kill -TERM "$publisher_pid"
+                }
+                publish_build_output "$1" "$2"
+            ''', stage, output)
+            self.assertEqual(result.returncode, 143, result.stderr)
+            self.assertEqual(list(root.iterdir()), [stage])
+            result = self.run_functions('publish_build_output "$1" "$2"', stage, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_publish_preserves_newlines_in_output_path(self):
         with tempfile.TemporaryDirectory() as directory:

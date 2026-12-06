@@ -27,7 +27,7 @@
 #include <glib.h>
 #include <gusb.h>
 #include <openssl/ssl.h>
-#include <poll.h>
+#include "goodix-tls-flight.h"
 #include <pthread.h>
 #include <errno.h>
 #include <stdio.h>
@@ -1731,17 +1731,6 @@ goodix_dev_deinit (FpDevice *dev, GError **error)
 
 // ---- TLS SECTION START ----
 
-/* TLS relay debug + coalesced-read helpers (ported from /tmp/libfprint
- * goodixtls@83e5522 read_all_tls_records + tls_hex_dump, adapted to the
- * single parked-TLS model here).
- *
- * The OpenSSL server side coalesces its flight (ServerHello..HelloDone,
- * CCS+Finished) into back-to-back TLS records on the socketpair. A single
- * read() on client_fd returns a short count as "success" and truncates the
- * flight, which desyncs the relay. Read whole records (5B header
- * type+ver+len, then body) until poll() reports no more data pending.
- * Bounded by buf_size; fp_dbg-gated and truncated so the hot path stays
- * a single line per flight (ticket 24/56). */
 static void
 goodix_tls_hex_dump (const char *label, const guint8 *data, int len)
 {
@@ -1758,67 +1747,6 @@ goodix_tls_hex_dump (const char *label, const guint8 *data, int len)
     g_string_append_printf (s, "\n  ... (%d more bytes)", len - 128);
   fp_dbg ("%s", s->str);
   g_string_free (s, TRUE);
-}
-
-static int
-goodix_tls_read_all_records (int fd, guint8 *buf, int buf_size)
-{
-  int total = 0;
-  struct pollfd pfd = { .fd = fd, .events = POLLIN };
-
-  for (;;)
-    {
-      int hdr_got = 0;
-      while (hdr_got < 5)
-        {
-          if (total + 5 - hdr_got > buf_size)
-            {
-              fp_dbg ("5e0a TLS-RELAY: buffer full at %d bytes", total);
-              return total;
-            }
-          int n = read (fd, buf + total + hdr_got, 5 - hdr_got);
-          if (n < 0 && errno == EINTR)
-            continue;
-          if (n <= 0)
-            {
-              fp_dbg ("5e0a TLS-RELAY: read header failed (got %d, errno %d)", n, errno);
-              return (n <= 0 && total == 0) ? n : total;
-            }
-          hdr_got += n;
-        }
-
-      int rec_len = (buf[total + 3] << 8) | buf[total + 4];
-      fp_dbg ("5e0a TLS-RELAY: record type=0x%02x ver=0x%02x%02x len=%d",
-              buf[total], buf[total + 1], buf[total + 2], rec_len);
-
-      total += 5;
-
-      int body_got = 0;
-      while (body_got < rec_len)
-        {
-          if (total + rec_len - body_got > buf_size)
-            {
-              fp_dbg ("5e0a TLS-RELAY: buffer full at %d bytes", total);
-              return total;
-            }
-          int n = read (fd, buf + total + body_got, rec_len - body_got);
-          if (n < 0 && errno == EINTR)
-            continue;
-          if (n <= 0)
-            {
-              fp_dbg ("5e0a TLS-RELAY: read body failed (got %d, errno %d)", n, errno);
-              return total + body_got;
-            }
-          body_got += n;
-        }
-      total += rec_len;
-
-      int ready = poll (&pfd, 1, 50);
-      if (ready <= 0 || !(pfd.revents & POLLIN))
-        break;
-    }
-
-  return total;
 }
 
 void
@@ -1869,10 +1797,10 @@ on_goodix_tls_read_handshake (FpDevice *dev, guint8 *data,
 
   int sent = goodix_tls_client_write (priv->tls_hop, data, length);
 
-  if (sent < 0)
+  if (length == 0 || sent != length)
     {
-      fpi_ssm_mark_failed (ssm, g_error_new (g_io_error_quark (), sent,
-                                             "failed to sent data to "
+      fpi_ssm_mark_failed (ssm, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
+                                             "failed to send data to "
                                              "tls server"));
       return;
     }
@@ -1890,36 +1818,28 @@ enum goodix_tls_handshake_stages {
 };
 
 static void
+goodix_tls_complete (FpDevice *dev, GError *error)
+{
+  FpiDeviceGoodixTlsPrivate *priv =
+    fpi_device_goodixtls_get_instance_private (FPI_DEVICE_GOODIXTLS (dev));
+  /* Completion can synchronously tear down TLS and start a new handshake. */
+  g_autofree GoodixCallbackInfo *waiter = g_steal_pointer (&priv->tls_ready_callback);
+  if (waiter)
+    ((GoodixNoneCallback) waiter->callback) (dev, waiter->user_data, error);
+  else
+    g_clear_error (&error);
+}
+
+static void
 on_tls_successfully_established (FpDevice *dev, gpointer user_data,
                                  GError *error)
 {
-  fp_dbg ("HANDSHAKE DONE");
-  FpiDeviceGoodixTls * self = FPI_DEVICE_GOODIXTLS (dev);
-  FpiDeviceGoodixTlsPrivate * priv =
-    fpi_device_goodixtls_get_instance_private (self);
-  if (!priv->tls_ready_callback)
-    {
-      /* Torn down mid-flight (shutdown releases without invoking): nobody
-       * waits, so drop. The error, if any, has no owner left — free it. */
-      fp_dbg ("HANDSHAKE DONE with no waiter, dropping");
-      if (error)
-        g_error_free (error);
-      return;
-    }
-  /* Ticket 86: 0xd4 completes on genuine MCU ACK without timing out. Propagate
-   * any unexpected transfer error to the activation callback. */
+  /* Ticket 86: report the MCU ACK or its transfer error to activation. */
   if (error)
-    {
-      fp_err ("failed to send TLS established: %s", error->message);
-      ((GoodixNoneCallback) priv->tls_ready_callback->callback)(
-        dev, priv->tls_ready_callback->user_data, error);
-      g_clear_pointer (&priv->tls_ready_callback, g_free);
-      return;
-    }
-  ((GoodixNoneCallback) priv->tls_ready_callback->callback)(
-    dev, priv->tls_ready_callback->user_data, NULL);
-  g_clear_pointer (&priv->tls_ready_callback, g_free);
+    fp_err ("failed to send TLS established: %s", error->message);
+  goodix_tls_complete (dev, error);
 }
+
 static void
 tls_handshake_done (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
@@ -1927,17 +1847,7 @@ tls_handshake_done (FpiSsm *ssm, FpDevice *dev, GError *error)
     {
       fp_err ("failed to do tls handshake: %s (code: %d)", error->message,
               error->code);
-      FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
-      FpiDeviceGoodixTlsPrivate *priv =
-        fpi_device_goodixtls_get_instance_private (self);
-      if (priv->tls_ready_callback)
-        {
-          ((GoodixNoneCallback) priv->tls_ready_callback->callback)(
-            dev, priv->tls_ready_callback->user_data, error);
-          g_clear_pointer (&priv->tls_ready_callback, g_free);
-        }
-      else
-        g_error_free (error);
+      goodix_tls_complete (dev, error);
       return;
     }
   goodix_send_tls_successfully_established (
@@ -1964,10 +1874,10 @@ tls_handshake_run (FpiSsm *ssm, FpDevice *dev)
     {
       guint8 buff[4096];
       int size = goodix_tls_read_all_records (priv->tls_hop->client_fd,
-                                              buff, sizeof (buff));
+                                              buff, sizeof (buff), TRUE);
       if (size <= 0)
         {
-          fpi_ssm_mark_failed (ssm, g_error_new (g_io_error_quark (), size,
+          fpi_ssm_mark_failed (ssm, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
                                                  "failed to read tls server "
                                                  "hello"));
           return;
@@ -1989,13 +1899,20 @@ tls_handshake_run (FpiSsm *ssm, FpDevice *dev)
     }
   else if (stage == TLS_HANDSHAKE_STAGE_CHANGE_CIPHER_S)
     {
-      fp_dbg ("Reading to proxy back");
+      /* The final client flight has been delivered. Wait for SSL_accept to
+       * authenticate it before forwarding the server flight or issuing 0xd4. */
+      if (!goodix_tls_finish_accept (priv->tls_hop))
+        {
+          fpi_ssm_mark_failed (ssm, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
+                                                 "TLS server rejected the handshake"));
+          return;
+        }
       guint8 buff[4096];
       int size = goodix_tls_read_all_records (priv->tls_hop->client_fd,
-                                              buff, sizeof (buff));
+                                              buff, sizeof (buff), FALSE);
       if (size <= 0)
         {
-          fpi_ssm_mark_failed (ssm, g_error_new (g_io_error_quark (), size,
+          fpi_ssm_mark_failed (ssm, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
                                                  "failed to read server "
                                                  "handshake"));
 
@@ -2033,24 +1950,19 @@ on_goodix_request_tls_connection (FpDevice *dev, guint8 *data,
        * The old code called goodix_send_tls_successfully_established
        * which swallowed the error and fired the callback as if TLS had
        * succeeded — causing scan commands on a dead channel. */
-      FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (dev);
-      FpiDeviceGoodixTlsPrivate *priv =
-        fpi_device_goodixtls_get_instance_private (self);
-      if (priv->tls_ready_callback)
-        {
-          ((GoodixNoneCallback) priv->tls_ready_callback->callback)(
-            dev, priv->tls_ready_callback->user_data, error);
-          g_clear_pointer (&priv->tls_ready_callback, g_free);
-        }
-      else
-        g_error_free (error);
+      goodix_tls_complete (dev, error);
       return;
     }
   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (user_data);
   FpiDeviceGoodixTlsPrivate *priv =
     fpi_device_goodixtls_get_instance_private (self);
 
-  goodix_tls_client_write (priv->tls_hop, data, length);
+  if (length == 0 || goodix_tls_client_write (priv->tls_hop, data, length) != length)
+    {
+      goodix_tls_complete (dev, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
+                                             "Failed to relay TLS ClientHello"));
+      return;
+    }
 
   do_tls_handshake (dev);
 }
@@ -2081,16 +1993,7 @@ goodix_tls_init (FpDevice *dev, GoodixNoneCallback callback, gpointer user_data)
        * server so a later claim can start clean (entry asserts NULL). */
       g_free (priv->tls_hop);
       priv->tls_hop = NULL;
-      if (priv->tls_ready_callback)
-        {
-          ((GoodixNoneCallback) priv->tls_ready_callback->callback)(
-            dev, priv->tls_ready_callback->user_data, err);
-          g_clear_pointer (&priv->tls_ready_callback, g_free);
-        }
-      else if (err)
-        {
-          g_error_free (err);
-        }
+      goodix_tls_complete (dev, err);
       return;
     }
 
@@ -2170,7 +2073,13 @@ goodix_tls_ready_image_handler (FpDevice *dev, guint8 *data,
         }
     }
 
-  goodix_tls_client_write (priv->tls_hop, tls_data, tls_len);
+  if (tls_len == 0 || goodix_tls_client_write (priv->tls_hop, tls_data, tls_len) != tls_len)
+    {
+      callback (dev, NULL, 0, cb_info->user_data,
+                g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED, "Failed to relay TLS image"));
+      g_free (cb_info);
+      return;
+    }
 
   guint32 size = 65535;
   g_autofree guint8 *buff = g_malloc (size);

@@ -19,7 +19,7 @@ check_install_destinations() {
 install_files() (
     set -euo pipefail
     local stage=$1 prefix=$2 dropdir=$3 dropin=$3/90-goodix.conf
-    local made_prefix=false made_dropdir=false committed=false dropin_tmp=''
+    local made_prefix=false made_dropdir=false committed=false dropin_tmp='' interrupted=0
     local marker='goodix-5e0a private install v1'
     check_install_destinations "$prefix" "$dropdir"
     # shellcheck disable=SC2329 # Invoked by the EXIT trap.
@@ -39,14 +39,21 @@ install_files() (
         fi
     }
     trap cleanup_install EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    mkdir -m 0755 -- "$prefix"
+    # Let each creation finish and record its result before handling a signal.
+    trap 'interrupted=130' INT
+    trap 'interrupted=143' TERM
+    (trap '' INT TERM; mkdir -m 0755 -- "$prefix")
     made_prefix=true
+    (( interrupted == 0 )) || exit "$interrupted"
     if [[ ! -d "$dropdir" ]]; then
-        mkdir -m 0755 -- "$dropdir"
+        (trap '' INT TERM; mkdir -m 0755 -- "$dropdir")
         made_dropdir=true
     fi
+    (( interrupted == 0 )) || exit "$interrupted"
+    dropin_tmp="$(trap '' INT TERM; mktemp -- "$dropdir/.goodix.XXXXXXXXXX")"
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    (( interrupted == 0 )) || exit "$interrupted"
     cp -R --no-preserve=ownership -- "$stage/." "$prefix/"
     chmod -R go-w -- "$prefix"
     if [[ $made_dropdir == true ]]; then
@@ -54,7 +61,6 @@ install_files() (
     else
         printf '%s\n%s\n' "$marker" 'keep existing drop-in directory' > "$prefix/.goodix-install"
     fi
-    dropin_tmp="$(mktemp -- "$dropdir/.goodix.XXXXXXXXXX")"
     printf '# %s\n[Service]\nEnvironment=LD_LIBRARY_PATH=%s/lib\nEnvironment=GOODIX_ENGINE_DLL_PATH=%s/GoodixEngineAdapter.dll\n' \
         "$marker" "$prefix" "$prefix" > "$dropin_tmp"
     chmod 0644 -- "$dropin_tmp"
@@ -117,7 +123,7 @@ build_stage() (
 
 publish_build_output() (
     set -euo pipefail
-    local stage=$1 output=$2 staging
+    local stage=$1 output=$2 staging='' interrupted=0
     local parent
     # Trim trailing slashes without losing newlines in path components.
     while [[ $output != / && $output == */ ]]; do
@@ -125,10 +131,13 @@ publish_build_output() (
     done
     [[ $output == */* ]] || output=./$output
     parent=${output%/*}
-    staging="$(mktemp -d -- "$parent/.goodix-build.XXXXXXXXXX")"
-    trap 'rm -rf -- "$staging"' EXIT
+    trap 'if [[ -n $staging ]]; then rm -rf -- "$staging"; fi' EXIT
+    trap 'interrupted=130' INT
+    trap 'interrupted=143' TERM
+    staging="$(trap '' INT TERM; mktemp -d -- "$parent/.goodix-build.XXXXXXXXXX")"
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    (( interrupted == 0 )) || exit "$interrupted"
     cp -R -- "$stage/." "$staging/"
     chmod 0755 -- "$staging"
     # A sibling rename publishes a complete tree. mv -n can skip a collision
