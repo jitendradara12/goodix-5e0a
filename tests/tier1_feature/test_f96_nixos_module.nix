@@ -12,12 +12,15 @@ let
   optIn = eval { services.fprintd.goodix.pamServices = true; };
   pamOff = default.security.pam.services;
   pamOn = optIn.security.pam.services;
+  # Path equality alone misses a string that GC can invalidate.
+  retainsEngine = config: file:
+    let path = config.systemd.services.fprintd.environment.GOODIX_ENGINE_DLL_PATH;
+    in path == "${file}" && builtins.hasContext path;
 in
 assert default.services.fprintd.goodix.dllFile == ../../windows_driver/GoodixEngineAdapter.dll;
-assert default.systemd.services.fprintd.environment.GOODIX_ENGINE_DLL_PATH
-  == toString ../../windows_driver/GoodixEngineAdapter.dll;
+assert retainsEngine default ../../windows_driver/GoodixEngineAdapter.dll;
 assert !(manual.systemd.services.fprintd.environment ? GOODIX_ENGINE_DLL_PATH);
-assert custom.systemd.services.fprintd.environment.GOODIX_ENGINE_DLL_PATH == toString ../../LICENSE;
+assert retainsEngine custom ../../LICENSE;
 # Effective PAM: NixOS enables fprintAuth whenever fprintd is enabled, so the
 # option must set an explicit false, not merely omit the assignment.
 assert pamOff.login.fprintAuth == false;

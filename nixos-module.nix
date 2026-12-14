@@ -53,10 +53,10 @@ in
       [ "login" "sudo" "hyprlock" "swaylock" "sddm" ]
       (_: { fprintAuth = lib.mkDefault cfg.pamServices; });
 
-    # An explicit store path follows configuration updates and rollbacks, unlike
-    # copy-once tmpfiles rules that leave an older engine in /var/lib/fprint.
+    # Interpolate the file so the unit retains the DLL across garbage collection.
+    # toString would leave only the filename in the unrooted flake source.
     systemd.services.fprintd.environment = lib.mkIf (cfg.dllFile != null) {
-      GOODIX_ENGINE_DLL_PATH = toString cfg.dllFile;
+      GOODIX_ENGINE_DLL_PATH = "${cfg.dllFile}";
     };
   };
 }

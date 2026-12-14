@@ -48,7 +48,16 @@ services.fprintd.goodix.pamServices = true;
 
 ## Enroll Fails?
 
-Many laptops lock the sensor with a unique hardware key during Windows setup. If `fprintd-enroll` fails with `enroll-unknown-error` or TLS errors (`bad record MAC`), extract your laptop's key directly on Linux using [`tools/extract_psk_whitebox.py`](docs/psk-extraction.md) (with Windows DPAPI as fallback). See **[docs/psk-extraction.md](docs/psk-extraction.md)**.
+On NixOS, check `journalctl -b -u fprintd` before deleting saved prints.
+If it reports `open failed` for `GoodixEngineAdapter.dll` with `errno=2`,
+the matching engine is missing. Older modules could lose it during Nix
+garbage collection. Update the Goodix input to a revision with the DLL
+dependency fix, rebuild and switch, then try `fprintd-verify` with an
+existing finger. This failure alone does not require re-enrollment.
+
+If the journal instead shows a TLS handshake failure such as `bad record MAC`,
+Windows setup may have configured a device-specific key. See the
+[PSK recovery guide](docs/psk-extraction.md) for Linux and Windows options.
 
 ## License and Credits
 
